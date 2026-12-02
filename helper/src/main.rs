@@ -4,6 +4,7 @@ mod frames;
 mod kilo;
 mod logs;
 mod ota;
+mod system;
 mod usage;
 mod waits;
 mod wifi;
@@ -110,6 +111,9 @@ struct State {
     tz: i64,
     agents: Vec<Agent>,
     more: usize,
+    /// The computer's CPU use and load average.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sys: Option<system::Sys>,
 }
 
 fn now() -> u64 {
@@ -172,7 +176,8 @@ fn child_name(description: &str, kind: &str) -> String {
     limit_text(&title, 40)
 }
 /// Keep a state frame within the display's 4 KB limit. Usage figures go first,
-/// then subagents, so the limit costs a session its card only as a last resort.
+/// then the computer's load, then subagents, so the limit costs a session its
+/// card only as a last resort.
 fn fit_frame(s: &mut State) -> Result<Vec<u8>> {
     let mut frame = serde_json::to_vec(s).context("encode state")?;
     while frame.len() > 4096 && !s.agents.is_empty() {
@@ -180,6 +185,8 @@ fn fit_frame(s: &mut State) -> Result<Vec<u8>> {
             a.limits.clear();
         } else if let Some(a) = s.agents.iter_mut().rev().find(|a| a.ctx.is_some()) {
             a.ctx = None;
+        } else if s.sys.is_some() {
+            s.sys = None;
         } else if let Some(a) = s.agents.iter_mut().rev().find(|a| !a.children.is_empty()) {
             a.children.pop();
         } else {
@@ -220,6 +227,7 @@ fn state(mut agents: Vec<Agent>) -> State {
         tz,
         agents,
         more,
+        sys: system::sample(),
     }
 }
 
@@ -1632,6 +1640,8 @@ mod tests {
         assert_eq!(v["v"], 1);
         assert_eq!(v["agents"].as_array().unwrap().len(), 5);
         assert!(s.agents.iter().any(|a| a.status == "waiting_task"));
+        assert!(v["sys"]["cpu"].as_u64().unwrap() <= 100);
+        assert_eq!(v["sys"]["load"].as_array().unwrap().len(), 3);
     }
     #[test]
     fn opencode_waits_use_current_message_and_running_parts_in_both_schemas() {
@@ -1792,6 +1802,7 @@ mod tests {
         let mut small = state(vec![agent(0)]);
         fit_frame(&mut small).unwrap();
         assert!(small.agents[0].ctx.is_some() && !small.agents[0].limits.is_empty());
+        assert!(small.sys.is_some());
     }
     #[test]
     fn cap_and_order() {

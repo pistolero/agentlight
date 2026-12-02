@@ -48,7 +48,13 @@ Each session is a card, colored by status:
 | **ERROR** | Red | Its last turn failed |
 | **IDLE** | Gray | Nothing has happened for 2 hours |
 
-The top bar shows a count for each status, the time, and whether the display is on USB or Wi-Fi.
+The top bar shows a count for each status, the time, and whether the display is on USB or Wi-Fi. It also shows how busy your computer is, in a small block left of the moon:
+
+- **CPU** is in 5% steps. It turns amber at 80% and red at 95%.
+- **load** is the 1-minute load average. It turns amber when it reaches the number of CPUs, and red at twice that.
+- **RAM** is the memory programs can still use, the *available* figure from `free`. It turns amber below 10% of the total and red below 5%.
+- **swap** is the free swap. It turns amber below 25% and red below 10%. It's hidden if there's no swap.
+- When the status counts need the room, the display shows only CPU and load.
 
 | To do this | Do this |
 |---|---|
@@ -220,7 +226,7 @@ To test the sleep-mode rules, run this from `firmware/`:
 g++ -std=c++17 -Iinclude tests/power_mode_test.cpp -o .pio/power_mode_test && .pio/power_mode_test
 ```
 
-A build counts as new, and gets offered as an update, only when its source or build flags change. The firmware accepts the part of the [managents v1 protocol](https://github.com/tonylook/managents/blob/main/docs/protocol.md) used here. The `WAITING TASK` status needs firmware 0.5.10 or later, so update the display before the helper.
+A build counts as new, and gets offered as an update, only when its source or build flags change. The firmware accepts the part of the [managents v1 protocol](https://github.com/tonylook/managents/blob/main/docs/protocol.md) used here. The `WAITING TASK` status needs firmware 0.5.10 or later, so update the display before the helper. The CPU, load and memory figures are an optional `sys` field in each `state` frame that older firmware ignores; the RAM and swap figures need firmware 0.5.20.
 
 ### Display notes
 

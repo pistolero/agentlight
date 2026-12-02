@@ -27,6 +27,13 @@ inline uint32_t receivedAt = 0;
 inline uint64_t hostTime = 0;
 inline int32_t tzOffset = 0;
 inline bool everConnected = false, usingWifi = false;
+// The computer's CPU use, load average and free memory in MiB. Anything the
+// helper didn't send stays at cpu < 0, !hasLoad or a zero total.
+struct SysLoad {
+  int cpu = -1; float load[3] = {}; bool hasLoad = false; int cores = 0;
+  uint32_t memFree = 0, memTotal = 0, swapFree = 0, swapTotal = 0;
+};
+inline SysLoad sysLoad;
 
 inline bool fresh() { return everConnected && millis() - receivedAt < STALE_MS; }
 inline uint32_t elapsed(uint32_t age) { return age + (millis() - receivedAt) / 1000; }

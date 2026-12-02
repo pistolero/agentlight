@@ -31,10 +31,82 @@ inline std::vector<UsagePart> usageParts(const Agent &a) {
   return parts;
 }
 
+// The computer's load as a 2x2 block: CPU over the 1-minute load average,
+// free RAM over free swap. Figures are rounded so they don't force a repaint
+// every frame, and each column keeps its width as the numbers change.
+struct SysCell { String label, value; uint16_t color; };
+struct SysColumn { SysCell cells[2]; int labelW, width; };
+inline String loadText(float v) {
+  char t[12]; snprintf(t, sizeof(t), v < 9.95f ? "%.1f" : "%.0f", v);
+  return t;
+}
+inline String gibText(uint32_t mib) {
+  char t[12]; float g = mib / 1024.f; snprintf(t, sizeof(t), g < 9.95f ? "%.1fG" : "%.0fG", g);
+  return t;
+}
+// Amber when less than `warn` percent is free, red below `alarm` percent.
+inline uint16_t freeColor(uint32_t free, uint32_t total, uint32_t warn, uint32_t alarm) {
+  uint64_t share = uint64_t(free) * 100;
+  return share < uint64_t(total) * alarm ? Theme::ERROR_ : share < uint64_t(total) * warn ? Theme::WAITING : Theme::TEXT2;
+}
+inline std::vector<SysColumn> sysColumns() {
+  using namespace Theme;
+  SysCell cpu, load, ram, swap;
+  if (sysLoad.cpu >= 0) {
+    int c = (sysLoad.cpu + 2) / 5 * 5;
+    cpu = {"CPU", String(c) + "%", usageColor(c)};
+  }
+  if (sysLoad.hasLoad) {
+    // More tasks waiting than there are CPUs to run them.
+    float perCore = sysLoad.cores ? sysLoad.load[0] / sysLoad.cores : 0;
+    load = {"load", loadText(sysLoad.load[0]), perCore >= 2 ? ERROR_ : perCore >= 1 ? WAITING : TEXT2};
+  }
+  if (sysLoad.memTotal) ram = {"RAM", gibText(sysLoad.memFree), freeColor(sysLoad.memFree, sysLoad.memTotal, 10, 5)};
+  if (sysLoad.swapTotal) swap = {"swap", gibText(sysLoad.swapFree), freeColor(sysLoad.swapFree, sysLoad.swapTotal, 25, 10)};
+  std::vector<SysColumn> columns;
+  auto column = [&](const SysCell &top, const SysCell &bottom, const char *widest) {
+    if (!top.label.length() && !bottom.label.length()) return;
+    SysColumn c{{top, bottom}, 0, 0};
+    c.labelW = max(canvas.textWidth(top.label, font_s16), canvas.textWidth(bottom.label, font_s16)) + 6;
+    int valueW = canvas.textWidth(widest, font_s16);
+    for (const SysCell &cell : c.cells) valueW = max(valueW, canvas.textWidth(cell.value, font_s16));
+    c.width = c.labelW + valueW;
+    columns.push_back(c);
+  };
+  column(cpu, load, "100%");
+  column(ram, swap, "9.9G");
+  return columns;
+}
+constexpr int SYS_GAP = 20;
+
 inline void topBar() {
   using namespace Theme;
   canvas.logo(36, BAR / 2, 8);
   canvas.text(58, (BAR - font_s20.height) / 2, "agentlight", font_s20, TEXT);
+  int brandRight = 58 + canvas.textWidth("agentlight", font_s20);
+
+  // Local clock from the helper's time, plus the transport in use.
+  String clock = clockText();
+  int right = WIDTH - MARGIN - 8;
+  canvas.textRight(right, (BAR - font_s20.height) / 2, clock, font_s20, TEXT);
+  int iconX = right - canvas.textWidth(clock, font_s20) - 26;
+  if (usingWifi) canvas.wifiIcon(iconX, BAR / 2 + 8, 16, TEXT2);
+  else canvas.usbIcon(iconX, BAR / 2, 18, TEXT2);
+
+  // Sleep control: tap to activate; during an alert, tap to go back to sleep.
+  int sleepRight = iconX - 22, controlsLeft;
+  if (power.alerting()) {
+    int w = canvas.pillWidth("Sleep", font_s16, 32, false);
+    canvas.pill(sleepRight - w, (BAR - 32) / 2, "Sleep", font_s16, BG, WAITING, 32);
+    addHit(sleepRight - w - 8, 0, w + 16, BAR, ToggleSleep);
+    controlsLeft = sleepRight - w - 8;
+  } else {
+    int cx = sleepRight - 18;
+    if (power.active()) { canvas.fillCircle(cx, BAR / 2, 18, RAISED); canvas.moon(cx, BAR / 2, 10, DONE, RAISED); }
+    else canvas.moon(cx, BAR / 2, 10, TEXT3, BG);
+    addHit(cx - 28, 0, 56, BAR, ToggleSleep);
+    controlsLeft = cx - 28;
+  }
 
   // Status summary, centered: one colored dot + count per status present.
   const char *keys[] = {"waiting", "error", "working", "waiting_task", "idle"};
@@ -51,6 +123,28 @@ inline void topBar() {
     n++;
   }
   int x = WIDTH / 2 - total / 2;
+
+  // Computer load, left of the controls: as many columns as the summary
+  // leaves room for. The summary moves left only as far as it has to.
+  std::vector<SysColumn> columns = sysColumns();
+  for (; !columns.empty(); columns.pop_back()) {
+    int width = 0;
+    for (const SysColumn &c : columns) width += (width ? SYS_GAP : 0) + c.width;
+    int sysLeft = controlsLeft - 16 - width;
+    if (sysLeft - 40 - total < brandRight + 28) continue;
+    x = min(x, sysLeft - 40 - total);
+    for (const SysColumn &c : columns) {
+      for (int row = 0; row < 2; row++) {
+        const SysCell &cell = c.cells[row];
+        int y = BAR / 2 - font_s16.height + row * font_s16.height;
+        canvas.text(sysLeft, y, cell.label, font_s16, TEXT3);
+        canvas.text(sysLeft + c.labelW, y, cell.value, font_s16, cell.color);
+      }
+      sysLeft += c.width + SYS_GAP;
+    }
+    break;
+  }
+
   for (int i = 0; i < n; i++) {
     if (i) x += 28;
     int width = 16 + canvas.textWidth(labels[i], font_s16);
@@ -62,27 +156,6 @@ inline void topBar() {
     canvas.fillCircle(x + 5, BAR / 2.f, 5, colors[i]);
     canvas.text(x + 16, (BAR - font_s16.height) / 2, labels[i], font_s16, idle[i] && showIdle ? TEXT : TEXT2);
     x += width;
-  }
-
-  // Local clock from the helper's time, plus the transport in use.
-  String clock = clockText();
-  int right = WIDTH - MARGIN - 8;
-  canvas.textRight(right, (BAR - font_s20.height) / 2, clock, font_s20, TEXT);
-  int iconX = right - canvas.textWidth(clock, font_s20) - 26;
-  if (usingWifi) canvas.wifiIcon(iconX, BAR / 2 + 8, 16, TEXT2);
-  else canvas.usbIcon(iconX, BAR / 2, 18, TEXT2);
-
-  // Sleep control: tap to activate; during an alert, tap to go back to sleep.
-  int sleepRight = iconX - 22;
-  if (power.alerting()) {
-    int w = canvas.pillWidth("Sleep", font_s16, 32, false);
-    canvas.pill(sleepRight - w, (BAR - 32) / 2, "Sleep", font_s16, BG, WAITING, 32);
-    addHit(sleepRight - w - 8, 0, w + 16, BAR, ToggleSleep);
-  } else {
-    int cx = sleepRight - 18;
-    if (power.active()) { canvas.fillCircle(cx, BAR / 2, 18, RAISED); canvas.moon(cx, BAR / 2, 10, DONE, RAISED); }
-    else canvas.moon(cx, BAR / 2, 10, TEXT3, BG);
-    addHit(cx - 28, 0, 56, BAR, ToggleSleep);
   }
   canvas.fillRect(0, BAR, WIDTH, 1, DIVIDER);
 }
@@ -191,6 +264,7 @@ inline uint32_t key() {
     for (int j = 0; j < a.childCount; j++) { k.add(a.children[j].name); k.add(a.children[j].status); }
   }
   for (int i = 0; i < agentCount; i++) k.add(agents[i].status);  // top bar counts
+  for (const SysColumn &c : sysColumns()) for (const SysCell &cell : c.cells) { k.add(cell.value); k.add(uint32_t(cell.color)); }
   return k.h;
 }
 

@@ -203,6 +203,24 @@ bool parseState(JsonObjectConst root) {
     for (int i = 0; i < n; i++) if ((next[i].status == "idle") == (idle == 1)) agents[placed++] = next[i];
   agentCount = n;
   moreAgents = root["more"] | 0; hostTime = root["now"].as<uint64_t>(); tzOffset = root["tz"] | 0;
+  // System figures are decoration too: anything malformed is just left out.
+  sysLoad = SysLoad();
+  JsonObjectConst sys = root["sys"].as<JsonObjectConst>();
+  if (sys["cpu"].is<uint8_t>() && sys["cpu"].as<uint8_t>() <= 100) sysLoad.cpu = sys["cpu"].as<uint8_t>();
+  JsonArrayConst load = sys["load"].as<JsonArrayConst>();
+  sysLoad.hasLoad = load.size() == 3;
+  for (int i = 0; sysLoad.hasLoad && i < 3; i++) {
+    sysLoad.load[i] = load[i].as<float>();
+    sysLoad.hasLoad = load[i].is<float>() && sysLoad.load[i] >= 0;
+  }
+  sysLoad.cores = max(0, sys["cores"] | 0);
+  auto memory = [&](const char *key, uint32_t &free, uint32_t &total) {
+    JsonArrayConst pair = sys[key].as<JsonArrayConst>();
+    if (pair.size() != 2 || !pair[0].is<uint32_t>() || !pair[1].is<uint32_t>() || pair[0].as<uint32_t>() > pair[1].as<uint32_t>()) return;
+    free = pair[0].as<uint32_t>(); total = pair[1].as<uint32_t>();
+  };
+  memory("mem", sysLoad.memFree, sysLoad.memTotal);
+  memory("swap", sysLoad.swapFree, sysLoad.swapTotal);
   receivedAt = millis(); everConnected = true;  // redraws follow from screenKey() changes
   std::vector<AgentStatus> statuses;
   for (int i = 0; i < n; i++) statuses.push_back({agents[i].id.c_str(), agents[i].status.c_str()});

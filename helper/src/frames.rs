@@ -67,7 +67,12 @@ impl Collector {
             .unwrap();
         let (at, frame) = guard.as_ref()?;
         let age = at.elapsed();
-        (age <= RESEND_LIMIT).then(|| aged(frame.clone(), age.as_secs()))
+        let mut frame = (age <= RESEND_LIMIT).then(|| aged(frame.clone(), age.as_secs()))?;
+        drop(guard);
+        // Gathering sessions can lag on a busy computer, which is exactly when
+        // its CPU figures matter, so those are always read fresh.
+        frame.sys = crate::system::sample();
+        Some(frame)
     }
 }
 impl Drop for Collector {
