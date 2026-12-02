@@ -87,15 +87,38 @@ public:
       }
   }
 
-  // ---- Text (ASCII Lato bitmaps, 4-bit coverage) ----
-  static unsigned char glyphIndex(char ch) { unsigned char c = ch; return (c < 32 || c > 126) ? '?' - 32 : c - 32; }
+  // ---- Text (UTF-8, Lato bitmaps with 4-bit coverage) ----
+  // The code point starting at byte i, moving i past it. Malformed bytes read as '?'.
+  static uint32_t nextChar(const String &s, unsigned &i) {
+    uint8_t c = s[i++];
+    if (c < 0x80) return c;
+    int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : -1;
+    if (extra < 0) return '?';
+    uint32_t cp = c & (0x3F >> extra);
+    for (int k = 0; k < extra; k++) {
+      if (i >= s.length() || (uint8_t(s[i]) & 0xC0) != 0x80) return '?';
+      cp = cp << 6 | (uint8_t(s[i++]) & 0x3F);
+    }
+    return cp;
+  }
+  // Byte offset of the character that ends at byte n.
+  static unsigned prevChar(const String &s, unsigned n) {
+    if (!n) return 0;
+    do n--; while (n && (uint8_t(s[n]) & 0xC0) == 0x80);
+    return n;
+  }
+  // Characters the font lacks are drawn as '?'.
+  static const FontGlyph &glyph(const BitmapFont &f, uint32_t cp) {
+    int g = fontGlyphIndex(cp);
+    return f.glyphs[g >= 0 && g < f.count ? g : '?' - 32];
+  }
   int textWidth(const String &s, const BitmapFont &f) const {
-    int w = 0; for (unsigned i = 0; i < s.length(); i++) w += f.glyphs[glyphIndex(s[i])].advance; return w;
+    int w = 0; for (unsigned i = 0; i < s.length();) w += glyph(f, nextChar(s, i)).advance; return w;
   }
   void text(int x, int y, const String &s, const BitmapFont &f, uint16_t color) {
     if (y >= cy1 || y + f.height <= cy0) return;
-    for (unsigned i = 0; i < s.length(); i++) {
-      const FontGlyph &g = f.glyphs[glyphIndex(s[i])];
+    for (unsigned i = 0; i < s.length();) {
+      const FontGlyph &g = glyph(f, nextChar(s, i));
       if (x < cx1 && x + g.width > cx0)
         for (int yy = 0; yy < f.height; yy++) for (int xx = 0; xx < g.width; xx++) {
           unsigned bit = yy * g.width + xx;
@@ -111,7 +134,7 @@ public:
 
   String fit(String value, const BitmapFont &f, int width) const {
     if (textWidth(value, f) <= width) return value;
-    while (value.length() > 1 && textWidth(value + "...", f) > width) value.remove(value.length() - 1);
+    while (value.length() > 1 && textWidth(value + "...", f) > width) value.remove(prevChar(value, value.length()));
     value.trim();
     return value + "...";
   }
@@ -133,7 +156,7 @@ public:
         if (int(lines.size()) >= maxLines) { truncated = true; break; }
         if (line.length()) { lines.push_back(line); line = ""; continue; }
         int cut = word.length();  // a single word wider than the line: hard-break it
-        while (cut > 1 && textWidth(word.substring(0, cut), f) > width) cut--;
+        while (prevChar(word, cut) > 0 && textWidth(word.substring(0, cut), f) > width) cut = prevChar(word, cut);
         lines.push_back(word.substring(0, cut)); i += cut;
       }
       if (truncated) break;
@@ -143,7 +166,7 @@ public:
     }
     if (truncated && !lines.empty()) {
       String l = lines.back();
-      while (l.length() && textWidth(l + "...", f) > width) l.remove(l.length() - 1);
+      while (l.length() && textWidth(l + "...", f) > width) l.remove(prevChar(l, l.length()));
       l.trim(); lines.back() = l + "...";
     }
     return lines;
