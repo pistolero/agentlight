@@ -1,8 +1,8 @@
 //! USB-approved, certificate-pinned TLS transport. Discovery never grants access.
 use crate::{
-    collect, env_path, home, logs,
+    env_path, home, logs,
     ota::{self, OtaImage},
-    state, Args,
+    Args,
 };
 use anyhow::{bail, Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -163,7 +163,7 @@ pub fn start(demo: bool, image: Option<Arc<OtaImage>>) -> Result<Server> {
             let image = image.clone();
             thread::spawn(move || {
                 if let Err(error) = serve(socket, config, demo, image.as_deref()) {
-                    eprintln!("Wi-Fi connection closed: {error}");
+                    crate::frames::note(&format!("Wi-Fi connection closed: {error}"));
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
             });
@@ -236,26 +236,40 @@ fn serve(
     }
     let logv = auth["logv"].as_u64().unwrap_or(1);
     write_json(&mut tls, &json!({"v":1,"t":"authorized"}))?;
-    eprintln!("Approved Wi-Fi display authenticated: {device}");
+    crate::frames::note(&format!("Approved Wi-Fi display authenticated: {device}"));
     if let Some(image) = image.filter(|i| ota::should_update(i, &auth, device)) {
         return ota::push(&mut tls, image, device, auth["fw"].as_str().unwrap_or(""));
     }
+    let collector = crate::frames::Collector::start(demo);
+    let mut s = None;
     loop {
         // Reload the allowlist, including revocations, before each update.
         if !authorized(device, token) {
             bail!("Revoked");
         }
-        let mut s = state(collect(demo));
-        crate::fit_frame(&mut s)?;
-        write_json(&mut tls, &serde_json::to_value(&s)?)?;
-        let until = Instant::now() + Duration::from_secs(2);
+        let cycle = Instant::now();
+        // Resend the latest frame on time, even when gathering the next one is
+        // slow, so the display doesn't report a lost connection.
+        if let Some(mut latest) = collector.latest(Duration::from_secs(10)) {
+            crate::fit_frame(&mut latest)?;
+            let started = Instant::now();
+            write_json(&mut tls, &serde_json::to_value(&latest)?)?;
+            if started.elapsed() >= crate::frames::SLOW {
+                crate::frames::note(&format!(
+                    "Sending status to {device} took {:.1} s",
+                    started.elapsed().as_secs_f32()
+                ));
+            }
+            s = Some(latest);
+        }
+        let until = cycle + crate::frames::PERIOD;
         let mut answered = false;
         while Instant::now() < until {
             if let Some(request) = read_json(&mut tls, &mut pending)? {
-                if answered {
+                let Some(s) = s.as_ref().filter(|_| !answered) else {
                     continue;
-                }
-                if let Some(response) = logs::answer(&request, &s, demo, logv) {
+                };
+                if let Some(response) = logs::answer(&request, s, demo, logv) {
                     if !authorized(device, token) {
                         bail!("Revoked");
                     }

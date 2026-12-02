@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+mod claude_tasks;
+mod frames;
 mod kilo;
 mod logs;
 mod ota;
@@ -100,7 +102,7 @@ struct Child {
     #[serde(skip)]
     quiet: u64,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct State {
     v: u8,
     t: &'static str,
@@ -360,7 +362,10 @@ fn claude_sessions() -> Vec<Agent> {
             let status = if waiting || r.status == "waiting" {
                 status
             } else {
-                at_prompt_status(status, || subagents_busy(&children))
+                at_prompt_status(status, || {
+                    subagents_busy(&children)
+                        || claude_background(&r.session_id, r.started_at / 1000)
+                })
             };
             let (status, age) = if waiting || r.status == "waiting" {
                 (status.into(), age)
@@ -381,6 +386,16 @@ fn claude_sessions() -> Vec<Agent> {
             }
         })
         .collect()
+}
+/// Whether a Workflow or Monitor the session started is still running.
+/// Claude Code reports background commands itself, Monitors that run one too.
+fn claude_background(session: &str, since: u64) -> bool {
+    if session.is_empty() || session.contains(['/', '\\']) || session == "." || session == ".." {
+        return false;
+    }
+    let root = env_path("CLAUDE_CONFIG_DIR", home().join(".claude"));
+    logs::claude_file(&root, Path::new(&format!("{session}.jsonl")))
+        .is_some_and(|path| claude_tasks::busy(&path, since, now()))
 }
 fn claude_waits(session: &str) -> waits::Evidence {
     if session.is_empty() || session.contains(['/', '\\']) || session == "." || session == ".." {
@@ -1519,17 +1534,32 @@ fn main() -> Result<()> {
             if !identified {
                 continue;
             }
-            eprintln!("Connected to {path}");
+            frames::note(&format!("Connected to {path}"));
+            let collector = frames::Collector::start(args.demo);
+            let mut s = None;
             loop {
-                let mut s = state(collect(args.demo));
-                let mut frame = fit_frame(&mut s)?;
-                frame.push(b'\n');
-                if port.write_all(&frame).is_err() {
-                    eprintln!("Disconnected from {path}");
-                    break;
+                let cycle = std::time::Instant::now();
+                // Resend the latest frame on time, even when gathering the next
+                // one is slow, so the display doesn't report a lost connection.
+                if let Some(mut latest) = collector.latest(Duration::from_secs(10)) {
+                    let mut frame = fit_frame(&mut latest)?;
+                    frame.push(b'\n');
+                    let started = std::time::Instant::now();
+                    if port.write_all(&frame).is_err() {
+                        frames::note(&format!("Disconnected from {path}"));
+                        break;
+                    }
+                    if started.elapsed() >= frames::SLOW {
+                        frames::note(&format!(
+                            "Sending status to {path} took {:.1} s",
+                            started.elapsed().as_secs_f32()
+                        ));
+                    }
+                    s = Some(latest);
                 }
+                let Some(s) = s.as_ref() else { continue };
                 // Keep the state cadence while receiving on-demand log requests.
-                let until = std::time::Instant::now() + Duration::from_secs(2);
+                let until = cycle + frames::PERIOD;
                 let mut incoming = Vec::new();
                 let mut overflow = false;
                 let mut answered = false;
@@ -1546,7 +1576,7 @@ fn main() -> Result<()> {
                                 if let Some(response) =
                                     serde_json::from_slice::<serde_json::Value>(&incoming)
                                         .ok()
-                                        .and_then(|r| logs::answer(&r, &s, args.demo, logv))
+                                        .and_then(|r| logs::answer(&r, s, args.demo, logv))
                                 {
                                     let mut frame = serde_json::to_vec(&response)?;
                                     frame.push(b'\n');

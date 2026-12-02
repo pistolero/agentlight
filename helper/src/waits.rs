@@ -69,7 +69,7 @@ impl Evidence {
             .unwrap_or_else(|| (base.0.into(), base.1))
     }
 }
-fn timestamp(v: &Value) -> Option<u64> {
+pub(crate) fn timestamp(v: &Value) -> Option<u64> {
     Some(
         chrono::DateTime::parse_from_rfc3339(v["timestamp"].as_str()?)
             .ok()?
