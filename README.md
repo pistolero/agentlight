@@ -14,7 +14,7 @@ It's based on the ideas and serial protocol of [managents](https://github.com/to
 - A Linux computer with [Rust](https://rustup.rs/), Python and [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/index.html)
 - A USB data cable
 
-3D-printable cases are in [`enclosure/`](enclosure/README.md). **They're a work in progress**, so expect fit problems and changes.
+A 3D-printable case is in [`enclosure/`](enclosure/README.md). **It's a work in progress**, so expect fit problems and changes.
 
 ## Quick start
 
