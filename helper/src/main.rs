@@ -4,6 +4,7 @@ mod frames;
 mod kilo;
 mod logs;
 mod ota;
+mod resources;
 mod system;
 mod usage;
 mod waits;
@@ -72,6 +73,12 @@ struct Agent {
     ctx: Option<Ctx>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     limits: Vec<PlanLimit>,
+    /// CPU, memory and folder size of the session's processes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    res: Option<resources::Res>,
+    /// Where those figures are measured from. Not sent.
+    #[serde(skip)]
+    source: resources::Source,
 }
 /// Context in use; `limit` is absent when the tool doesn't record a size.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -176,13 +183,15 @@ fn child_name(description: &str, kind: &str) -> String {
     limit_text(&title, 40)
 }
 /// Keep a state frame within the display's 4 KB limit. Usage figures go first,
-/// then the computer's load, then subagents, so the limit costs a session its
-/// card only as a last resort.
+/// plan limits, then resource use, then context, then the computer's load,
+/// then subagents, so the limit costs a session its card only as a last resort.
 fn fit_frame(s: &mut State) -> Result<Vec<u8>> {
     let mut frame = serde_json::to_vec(s).context("encode state")?;
     while frame.len() > 4096 && !s.agents.is_empty() {
         if let Some(a) = s.agents.iter_mut().rev().find(|a| !a.limits.is_empty()) {
             a.limits.clear();
+        } else if let Some(a) = s.agents.iter_mut().rev().find(|a| a.res.is_some()) {
+            a.res = None;
         } else if let Some(a) = s.agents.iter_mut().rev().find(|a| a.ctx.is_some()) {
             a.ctx = None;
         } else if s.sys.is_some() {
@@ -391,6 +400,13 @@ fn claude_sessions() -> Vec<Agent> {
                 tasks: claude_tasks(&r.session_id, r.pid),
                 ctx: usage::claude_context(&r.session_id),
                 limits: vec![],
+                res: None,
+                source: resources::Source::new(
+                    vec![pid],
+                    resources::CLAUDE,
+                    [pid.to_string()],
+                    &r.cwd,
+                ),
             }
         })
         .collect()
@@ -633,11 +649,9 @@ fn opencode_jobs_running(db: &Connection, dir: &str, session: Option<&str>) -> b
 }
 fn opencode_waits(db: &Connection, dir: &str, session: Option<&str>) -> waits::Evidence {
     let mut evidence = waits::Evidence::default();
-    let session = session.map(str::to_owned).or_else(|| {
-        db.query_row("SELECT id FROM session_v2 WHERE directory=?1 AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 1", [dir], |r| r.get::<_,String>(0)).or_else(|_| {
-            db.query_row("SELECT id FROM session WHERE directory=?1 AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 1", [dir], |r| r.get(0))
-        }).ok()
-    });
+    let session = session
+        .map(str::to_owned)
+        .or_else(|| opencode_latest_in(db, dir));
     let Some(session) = session else {
         return evidence;
     };
@@ -673,6 +687,16 @@ fn opencode_waits(db: &Connection, dir: &str, session: Option<&str>) -> waits::E
     evidence
 }
 
+/// The folder's most recently updated top-level OpenCode session.
+fn opencode_latest_in(db: &Connection, dir: &str) -> Option<String> {
+    db.query_row("SELECT id FROM session_v2 WHERE directory=?1 AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 1", [dir], |r| r.get::<_,String>(0)).or_else(|_| {
+        db.query_row("SELECT id FROM session WHERE directory=?1 AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 1", [dir], |r| r.get(0))
+    }).ok()
+}
+fn opencode_latest_session(dir: &str) -> Option<String> {
+    let path = env_path("XDG_DATA_HOME", home().join(".local/share")).join("opencode/opencode.db");
+    opencode_latest_in(&open_db(&path)?, dir)
+}
 fn opencode_children(session_id: &str) -> Vec<Child> {
     let path = env_path("XDG_DATA_HOME", home().join(".local/share")).join("opencode/opencode.db");
     let Some(db) = open_db(&path) else {
@@ -1240,7 +1264,10 @@ fn opencode_tabs(dir: &str) -> Vec<OpenTab> {
 fn process_sessions() -> Vec<Agent> {
     let mut result = Vec::new();
     let mut codex_plan = usage::CodexUsage::default();
-    let mut seen = HashSet::new();
+    // Codex and OpenCode processes in one folder share a card, and all of
+    // them count towards its figures.
+    let mut folder_pids: std::collections::HashMap<(String, String), Vec<u32>> =
+        Default::default();
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
         Err(_) => return result,
@@ -1289,8 +1316,14 @@ fn process_sessions() -> Vec<Agent> {
         };
         let dir = cwd.to_string_lossy();
         // Every Kilo terminal is its own card; other tools share one per folder.
-        if !is_kilo && !seen.insert((executable.to_owned(), cwd.clone())) {
-            continue;
+        if !is_kilo {
+            let pids = folder_pids
+                .entry((executable.to_owned(), dir.to_string()))
+                .or_default();
+            pids.push(pid);
+            if pids.len() > 1 {
+                continue;
+            }
         }
         if matches!(executable, "kilo" | ".kilo") {
             let args: Vec<_> = args.iter().map(|s| s.as_ref()).collect();
@@ -1304,6 +1337,14 @@ fn process_sessions() -> Vec<Agent> {
             if !tabs.is_empty() {
                 for tab in tabs {
                     let (status, age) = opencode_status(&dir, Some(&tab.session_id));
+                    let children = opencode_children(&tab.session_id);
+                    let source = resources::Source::new(
+                        vec![pid],
+                        resources::OPENCODE,
+                        std::iter::once(tab.session_id.clone())
+                            .chain(children.iter().map(|c| c.id.clone())),
+                        &dir,
+                    );
                     result.push(Agent {
                         id: limit_text(&format!("opencode:{}", tab.session_id), 48),
                         kind: executable.into(),
@@ -1311,10 +1352,12 @@ fn process_sessions() -> Vec<Agent> {
                         activity: activity(&tab.title),
                         status,
                         age,
-                        children: opencode_children(&tab.session_id),
+                        children,
                         tasks: None,
                         ctx: usage::opencode_context(&tab.session_id),
                         limits: vec![],
+                        res: None,
+                        source,
                     });
                 }
                 continue;
@@ -1378,6 +1421,21 @@ fn process_sessions() -> Vec<Agent> {
         if codex_usage.at > codex_plan.at {
             codex_plan = codex_usage.clone();
         }
+        let source = match &codex {
+            Some(thread) => resources::Source::new(
+                vec![pid],
+                resources::CODEX,
+                std::iter::once(thread.id.clone()).chain(children.iter().map(|c| c.id.clone())),
+                &dir,
+            ),
+            None if executable == "opencode" => resources::Source::new(
+                vec![pid],
+                resources::OPENCODE,
+                opencode_latest_session(&dir),
+                &dir,
+            ),
+            None => resources::Source::new(vec![pid], resources::CODEX, None, &dir),
+        };
         result.push(Agent {
             id: format!("{executable}:{pid}"),
             kind: executable.into(),
@@ -1389,7 +1447,15 @@ fn process_sessions() -> Vec<Agent> {
             tasks: None,
             ctx: codex_usage.ctx,
             limits: vec![],
+            res: None,
+            source,
         });
+    }
+    for agent in result.iter_mut().filter(|a| a.kind != "kilo") {
+        let key = (agent.kind.clone(), agent.source.dir.to_string_lossy().into_owned());
+        if let Some(pids) = folder_pids.get(&key) {
+            agent.source.roots = pids.clone();
+        }
     }
     // Plan limits belong to the account, so the newest reading applies to all.
     let windows = usage::current_windows(&codex_plan, now());
@@ -1456,11 +1522,20 @@ fn collect(demo: bool) -> Vec<Agent> {
                 } else {
                     vec![]
                 },
+                res: Some(resources::Res {
+                    c: [340, 12, 0, 0, 105][i],
+                    m: [2900, 640, 410, 180, 1250][i],
+                    d: [Some(12_400), Some(860), None, Some(95), Some(3100)][i],
+                    n: [23, 4, 2, 1, 9][i],
+                    f: [Some(7), None, None, None, None][i],
+                }),
+                source: Default::default(),
             })
             .collect();
     }
     let mut agents = claude_sessions();
     agents.extend(process_sessions());
+    resources::measure(&mut agents);
     agents
 }
 
@@ -1608,8 +1683,24 @@ fn main() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    pub(crate) fn bare_agent(id: &str) -> Agent {
+        Agent {
+            id: id.into(),
+            kind: "claude".into(),
+            name: "x".into(),
+            activity: None,
+            status: "working".into(),
+            age: 0,
+            children: vec![],
+            tasks: None,
+            ctx: None,
+            limits: vec![],
+            res: None,
+            source: Default::default(),
+        }
+    }
     #[test]
     fn tail_answers_only_known_agents_and_children() {
         let s = state(collect(true));
@@ -1788,6 +1879,14 @@ mod tests {
                     p: 2,
                 },
             ],
+            res: Some(resources::Res {
+                c: 1234,
+                m: 12345,
+                d: Some(123456),
+                n: 12,
+                f: Some(4),
+            }),
+            source: Default::default(),
         };
         let mut s = state((0..24).map(agent).collect());
         let frame = fit_frame(&mut s).unwrap();
@@ -1798,10 +1897,25 @@ mod tests {
             "usage figures must go before any session"
         );
         assert_eq!(s.more, 0);
+        // Plan limits go first, then resource use, then context.
+        let mut dropped_res = false;
+        for n in 1..=24 {
+            let mut s = state((0..n).map(agent).collect());
+            fit_frame(&mut s).unwrap();
+            if s.agents.iter().any(|a| a.res.is_none()) {
+                dropped_res = true;
+                assert!(s.agents.iter().all(|a| a.limits.is_empty()));
+            }
+            if s.agents.iter().any(|a| a.ctx.is_none()) {
+                assert!(s.agents.iter().all(|a| a.res.is_none()));
+            }
+        }
+        assert!(dropped_res);
         // Everything that fits is left alone.
         let mut small = state(vec![agent(0)]);
         fit_frame(&mut small).unwrap();
         assert!(small.agents[0].ctx.is_some() && !small.agents[0].limits.is_empty());
+        assert!(small.agents[0].res.is_some());
         assert!(small.sys.is_some());
     }
     #[test]
@@ -1817,6 +1931,8 @@ mod tests {
             tasks: None,
             ctx: None,
             limits: vec![],
+            res: None,
+            source: Default::default(),
         };
         let s = state(vec![a; 30]);
         assert_eq!(s.more, 6);
@@ -1835,6 +1951,8 @@ mod tests {
             tasks: None,
             ctx: None,
             limits: vec![],
+            res: None,
+            source: Default::default(),
         };
         let ids = |s: &State| s.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
         // Idle goes last, whatever its name.

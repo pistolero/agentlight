@@ -17,6 +17,13 @@ struct Agent {
   int childCount;
   PlanLimit limits[MAX_LIMITS];
   int limitCount;
+  // What the session's processes use: CPU in percent of one core (-1 when
+  // not sent), memory and folder size in MiB (disk -1 until measured).
+  int32_t cpu, disk;
+  uint32_t mem, procs;
+  // Highlights for a session using a lot: 0 none, 1 amber, 2 red. diskFree
+  // is the percent free on its folder's disk, sent only when that is low.
+  uint8_t cpuLevel, memLevel, diskLevel, diskFree;
 };
 
 inline Canvas canvas;
@@ -27,11 +34,11 @@ inline uint32_t receivedAt = 0;
 inline uint64_t hostTime = 0;
 inline int32_t tzOffset = 0;
 inline bool everConnected = false, usingWifi = false;
-// The computer's CPU use, load average and free memory in MiB. Anything the
-// helper didn't send stays at cpu < 0, !hasLoad or a zero total.
+// The computer's CPU use, load average, and free memory and disk in MiB.
+// Anything the helper didn't send stays at cpu < 0, !hasLoad or a zero total.
 struct SysLoad {
   int cpu = -1; float load[3] = {}; bool hasLoad = false; int cores = 0;
-  uint32_t memFree = 0, memTotal = 0, swapFree = 0, swapTotal = 0;
+  uint32_t memFree = 0, memTotal = 0, swapFree = 0, swapTotal = 0, diskFree = 0, diskTotal = 0;
 };
 inline SysLoad sysLoad;
 

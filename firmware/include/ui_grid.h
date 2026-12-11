@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include "app_state.h"
 
 // Main screen: summary bar plus one tinted card per agent session.
@@ -6,8 +7,9 @@ namespace GridScreen {
 constexpr int BAR = 56;
 inline String clockText();
 
-// One figure in a card's usage text, like "ctx 64%" or "7d 1%".
-struct UsagePart { String text; uint16_t color; };
+// One figure in a card's usage text, like "ctx 64%" or "7d 1%". When the row
+// runs out of room, the lowest `keep` goes first.
+struct UsagePart { String text; uint16_t color; int keep; };
 inline uint16_t usageColor(uint32_t percent) {
   return percent >= 95 ? Theme::ERROR_ : percent >= 80 ? Theme::WAITING : Theme::TEXT2;
 }
@@ -20,19 +22,56 @@ inline String tokensText(uint32_t n) {
   else snprintf(t, sizeof(t), "%u", unsigned(n));
   return t;
 }
+// CPU in percent of one core, to about two significant figures so the
+// screen doesn't repaint for every small change.
+inline String cpuText(uint32_t percent) {
+  uint32_t step = percent < 10 ? 1 : percent < 100 ? 5 : percent < 1000 ? 10 : 100;
+  return String((percent + step / 2) / step * step) + "%";
+}
+inline String gibText(uint32_t mib);
+// Memory or disk size, from MiB: "840M", "1.4G", "12G", "1.2T".
+inline String sizeText(uint32_t mib) {
+  char t[12];
+  if (mib < 100) snprintf(t, sizeof(t), "%uM", unsigned(mib));
+  else if (mib < 995) snprintf(t, sizeof(t), "%uM", unsigned((mib + 5) / 10 * 10));
+  else if (mib < 1019904) return gibText(mib);
+  else snprintf(t, sizeof(t), "%.1fT", mib / 1048576.f);
+  return t;
+}
+inline String processesText(uint32_t n) { return String(n) + (n == 1 ? " process" : " processes"); }
+inline uint16_t levelColor(uint8_t level) { return level >= 2 ? Theme::ERROR_ : level ? Theme::WAITING : Theme::TEXT2; }
 inline std::vector<UsagePart> usageParts(const Agent &a) {
   std::vector<UsagePart> parts;
   if (a.limit) {
     uint32_t percent = uint64_t(a.used) * 100 / a.limit;
-    parts.push_back({"ctx " + String(percent) + "%", usageColor(percent)});
-  } else if (a.used) parts.push_back({"ctx " + tokensText(a.used), Theme::TEXT2});
+    parts.push_back({"ctx " + String(percent) + "%", usageColor(percent), 4});
+  } else if (a.used) parts.push_back({"ctx " + tokensText(a.used), Theme::TEXT2, 4});
   for (int i = 0; i < a.limitCount; i++)
-    parts.push_back({a.limits[i].label + " " + String(a.limits[i].percent) + "%", usageColor(a.limits[i].percent)});
+    parts.push_back({a.limits[i].label + " " + String(a.limits[i].percent) + "%", usageColor(a.limits[i].percent), 1});
+  // An idle session's "cpu 0%" is just noise. A highlighted figure is the
+  // last of these to give way.
+  if (a.cpu > 0) parts.push_back({"cpu " + cpuText(a.cpu), levelColor(a.cpuLevel), 3});
+  if (a.cpu >= 0 && a.mem) parts.push_back({"mem " + sizeText(a.mem), levelColor(a.memLevel), a.memLevel ? 3 : 2});
+  if (a.disk >= 0) parts.push_back({"disk " + sizeText(a.disk), levelColor(a.diskLevel), a.diskLevel ? 3 : 0});
+  return parts;
+}
+constexpr int USAGE_GAP = 12;
+// The parts that fit in `width`, dropping the least important first.
+inline std::vector<UsagePart> fitUsage(std::vector<UsagePart> parts, int width) {
+  auto total = [&] {
+    int w = 0;
+    for (const UsagePart &p : parts) w += (w ? USAGE_GAP : 0) + canvas.textWidth(p.text, font_s16);
+    return w;
+  };
+  while (!parts.empty() && total() > width) {
+    auto least = std::min_element(parts.begin(), parts.end(), [](const UsagePart &x, const UsagePart &y) { return x.keep < y.keep; });
+    parts.erase(least);
+  }
   return parts;
 }
 
 // The computer's load as a 2x2 block: CPU over the 1-minute load average,
-// free RAM over free swap. Figures are rounded so they don't force a repaint
+// free RAM over free disk space. Figures are rounded so they don't force a repaint
 // every frame, and each column keeps its width as the numbers change.
 struct SysCell { String label, value; uint16_t color; };
 struct SysColumn { SysCell cells[2]; int labelW, width; };
@@ -49,13 +88,21 @@ inline uint16_t freeColor(uint32_t free, uint32_t total, uint32_t warn, uint32_t
   uint64_t share = uint64_t(free) * 100;
   return share < uint64_t(total) * alarm ? Theme::ERROR_ : share < uint64_t(total) * warn ? Theme::WAITING : Theme::TEXT2;
 }
-inline std::vector<SysColumn> sysColumns() {
+// How urgent a figure is, by its color: what stays when room runs out.
+inline int urgency(const SysCell &c) {
+  return !c.label.length() ? -1 : c.color == Theme::ERROR_ ? 2 : c.color == Theme::WAITING ? 1 : 0;
+}
+constexpr int SYS_LABEL_GAP = 4, SYS_GAP = 12, SUMMARY_GAP = 28;
+// Layouts to try, widest first. In full: CPU over load, RAM over free disk,
+// and swap only while it runs low. When that doesn't fit, one column: CPU
+// over whichever other figure is most urgent, load if none is.
+inline std::vector<std::vector<SysColumn>> sysLayouts() {
   using namespace Theme;
-  SysCell cpu, load, ram, swap;
-  if (sysLoad.cpu >= 0) {
-    int c = (sysLoad.cpu + 2) / 5 * 5;
-    cpu = {"CPU", String(c) + "%", usageColor(c)};
-  }
+  SysCell cpu, load, ram, swap, disk;
+  // CPU in percent of one core, like each card's figure; its color still
+  // follows how busy the whole computer is.
+  int cores = max(1, sysLoad.cores);
+  if (sysLoad.cpu >= 0) cpu = {"CPU", cpuText(uint32_t(sysLoad.cpu) * cores), usageColor(sysLoad.cpu)};
   if (sysLoad.hasLoad) {
     // More tasks waiting than there are CPUs to run them.
     float perCore = sysLoad.cores ? sysLoad.load[0] / sysLoad.cores : 0;
@@ -63,21 +110,45 @@ inline std::vector<SysColumn> sysColumns() {
   }
   if (sysLoad.memTotal) ram = {"RAM", gibText(sysLoad.memFree), freeColor(sysLoad.memFree, sysLoad.memTotal, 10, 5)};
   if (sysLoad.swapTotal) swap = {"swap", gibText(sysLoad.swapFree), freeColor(sysLoad.swapFree, sysLoad.swapTotal, 25, 10)};
-  std::vector<SysColumn> columns;
-  auto column = [&](const SysCell &top, const SysCell &bottom, const char *widest) {
-    if (!top.label.length() && !bottom.label.length()) return;
+  // The fullest disk the home folder or a session's folder is on.
+  if (sysLoad.diskTotal) disk = {"disk", sizeText(sysLoad.diskFree), freeColor(sysLoad.diskFree, sysLoad.diskTotal, 10, 5)};
+
+  // Each column reserves room for its longest label and widest value, so it
+  // keeps its width as the figures change.
+  String cpuWidest = String(cores * 100) + "%";
+  auto column = [&](const SysCell &top, const SysCell &bottom, std::initializer_list<const char *> labels, std::initializer_list<const char *> widest) {
     SysColumn c{{top, bottom}, 0, 0};
-    c.labelW = max(canvas.textWidth(top.label, font_s16), canvas.textWidth(bottom.label, font_s16)) + 6;
-    int valueW = canvas.textWidth(widest, font_s16);
+    int valueW = 0;
+    for (const char *l : labels) c.labelW = max(c.labelW, canvas.textWidth(l, font_s16));
+    for (const char *w : widest) valueW = max(valueW, canvas.textWidth(w, font_s16));
     for (const SysCell &cell : c.cells) valueW = max(valueW, canvas.textWidth(cell.value, font_s16));
+    c.labelW += SYS_LABEL_GAP;
     c.width = c.labelW + valueW;
-    columns.push_back(c);
+    return c;
   };
-  column(cpu, load, "100%");
-  column(ram, swap, "9.9G");
-  return columns;
+  auto shown = [](const SysCell &a, const SysCell &b) { return a.label.length() || b.label.length(); };
+
+  std::vector<std::vector<SysColumn>> layouts;
+  std::vector<SysColumn> full;
+  if (shown(cpu, load)) full.push_back(column(cpu, load, {"CPU", "load"}, {cpuWidest.c_str()}));
+  if (shown(ram, disk)) full.push_back(column(ram, disk, {"RAM", "disk"}, {"999G"}));
+  if (urgency(swap) > 0) {
+    // Low swap gets its own column; without room for it, it takes load's place.
+    std::vector<SysColumn> two;
+    SysCell under = urgency(swap) >= urgency(load) ? swap : load;
+    if (shown(cpu, under)) two.push_back(column(cpu, under, {"CPU", "load", "swap"}, {cpuWidest.c_str(), "9.9G"}));
+    if (shown(ram, disk)) two.push_back(column(ram, disk, {"RAM", "disk"}, {"999G"}));
+    full.push_back(column(swap, SysCell(), {"swap"}, {"9.9G"}));
+    layouts.push_back(full);
+    full = two;
+  }
+  if (!full.empty()) layouts.push_back(full);
+
+  SysCell bottom = load;
+  for (const SysCell *c : {&ram, &disk, &swap}) if (urgency(*c) > urgency(bottom)) bottom = *c;
+  if (shown(cpu, bottom)) layouts.push_back({column(cpu, bottom, {"CPU", "load", "RAM", "disk", "swap"}, {cpuWidest.c_str(), "999G"})});
+  return layouts;
 }
-constexpr int SYS_GAP = 20;
 
 inline void topBar() {
   using namespace Theme;
@@ -124,19 +195,19 @@ inline void topBar() {
   }
   int x = WIDTH / 2 - total / 2;
 
-  // Computer load, left of the controls: as many columns as the summary
+  // Computer load, left of the controls: the fullest layout the summary
   // leaves room for. The summary moves left only as far as it has to.
-  std::vector<SysColumn> columns = sysColumns();
-  for (; !columns.empty(); columns.pop_back()) {
+  for (const std::vector<SysColumn> &columns : sysLayouts()) {
     int width = 0;
     for (const SysColumn &c : columns) width += (width ? SYS_GAP : 0) + c.width;
     int sysLeft = controlsLeft - 16 - width;
-    if (sysLeft - 40 - total < brandRight + 28) continue;
-    x = min(x, sysLeft - 40 - total);
+    if (sysLeft - SUMMARY_GAP - total < brandRight + 28) continue;
+    x = min(x, sysLeft - SUMMARY_GAP - total);
     for (const SysColumn &c : columns) {
-      for (int row = 0; row < 2; row++) {
+      bool single = !c.cells[1].label.length();
+      for (int row = 0; row < (single ? 1 : 2); row++) {
         const SysCell &cell = c.cells[row];
-        int y = BAR / 2 - font_s16.height + row * font_s16.height;
+        int y = single ? (BAR - font_s16.height) / 2 : BAR / 2 - font_s16.height + row * font_s16.height;
         canvas.text(sysLeft, y, cell.label, font_s16, TEXT3);
         canvas.text(sysLeft + c.labelW, y, cell.value, font_s16, cell.color);
       }
@@ -192,15 +263,16 @@ inline void card(int index, int x, int y, int w, int h) {
     if (int(lines.size()) * fonts[i]->height <= room && !cut) break;
   }
   for (auto &line : lines) { canvas.text(ix, cy, line, *font, TEXT); cy += font->height; }
-  // Subtitle row: usage figures on the right; the project name gives way to them.
+  // Subtitle row: usage figures on the right; the project name gives way to
+  // them, and they to the agent's kind.
+  String kind = kindLabel(a.kind);
   int usageX = ix + iw;
-  std::vector<UsagePart> usage = usageParts(a);
+  std::vector<UsagePart> usage = fitUsage(usageParts(a), iw - canvas.textWidth(kind, font_s16) - 26);
   for (int i = int(usage.size()) - 1; i >= 0; i--) {
     usageX -= canvas.textWidth(usage[i].text, font_s16);
     canvas.text(usageX, cy + 2, usage[i].text, font_s16, usage[i].color);
-    usageX -= 12;
+    usageX -= USAGE_GAP;
   }
-  String kind = kindLabel(a.kind);
   int nameRoom = usageX - 8 - ix - canvas.textWidth(kind, font_s16) - 18;
   dotted(ix, cy + 2, a.activity.length() && nameRoom >= 40 ? canvas.fit(a.name, font_s16, nameRoom) : "", kind, font_s16, TEXT2);
 
@@ -260,11 +332,11 @@ inline uint32_t key() {
   for (int i = page * PAGE_SIZE; i < min(visibleAgents(), (page + 1) * PAGE_SIZE); i++) {
     const Agent &a = agents[i];
     k.add(a.status); k.add(a.activity); k.add(a.name); k.add(a.kind); k.add(duration(elapsed(a.age)));
-    k.add(a.tasksDone); k.add(a.tasksTotal); for (const UsagePart &part : usageParts(a)) k.add(part.text);
+    k.add(a.tasksDone); k.add(a.tasksTotal); for (const UsagePart &part : usageParts(a)) { k.add(part.text); k.add(uint32_t(part.color)); }
     for (int j = 0; j < a.childCount; j++) { k.add(a.children[j].name); k.add(a.children[j].status); }
   }
   for (int i = 0; i < agentCount; i++) k.add(agents[i].status);  // top bar counts
-  for (const SysColumn &c : sysColumns()) for (const SysCell &cell : c.cells) { k.add(cell.value); k.add(uint32_t(cell.color)); }
+  for (const auto &layout : sysLayouts()) for (const SysColumn &c : layout) for (const SysCell &cell : c.cells) { k.add(cell.label); k.add(cell.value); k.add(uint32_t(cell.color)); }
   return k.h;
 }
 

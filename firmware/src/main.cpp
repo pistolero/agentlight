@@ -155,6 +155,24 @@ void acceptLog(JsonObjectConst doc) {
   if (changed) dirty = true;
 }
 
+// While the computer is busy or short of memory, as the top bar shows, the
+// session using the most of it is highlighted in the same color, if it
+// accounts for at least a tenth of what's in use. Ties all count.
+void highlightHeavy() {
+  auto level = [](uint16_t color) -> uint8_t { return color == Theme::ERROR_ ? 2 : color == Theme::WAITING ? 1 : 0; };
+  uint8_t cpuPressure = sysLoad.cpu >= 0 ? level(GridScreen::usageColor(sysLoad.cpu)) : 0;
+  uint8_t memPressure = sysLoad.memTotal ? level(GridScreen::freeColor(sysLoad.memFree, sysLoad.memTotal, 10, 5)) : 0;
+  int32_t topCpu = 0; uint32_t topMem = 0;
+  for (int i = 0; i < agentCount; i++) { topCpu = max(topCpu, agents[i].cpu); if (agents[i].cpu >= 0) topMem = max(topMem, agents[i].mem); }
+  uint64_t busyCpu = uint64_t(max(0, sysLoad.cpu)) * max(1, sysLoad.cores);  // in percent of one core
+  uint64_t usedMem = sysLoad.memTotal - sysLoad.memFree;
+  for (int i = 0; i < agentCount; i++) {
+    Agent &a = agents[i];
+    if (cpuPressure && a.cpu > 0 && a.cpu == topCpu && uint64_t(a.cpu) * 10 >= busyCpu) a.cpuLevel = cpuPressure;
+    if (memPressure && a.cpu >= 0 && a.mem && a.mem == topMem && uint64_t(a.mem) * 10 >= usedMem) a.memLevel = memPressure;
+  }
+}
+
 bool parseState(JsonObjectConst root) {
   if (!root["now"].is<uint64_t>() || !root["agents"].is<JsonArrayConst>()) return false;
   JsonArrayConst list = root["agents"].as<JsonArrayConst>();
@@ -196,6 +214,18 @@ bool parseState(JsonObjectConst root) {
       v.used = ctx["used"].as<uint32_t>();
       if (!ctx["limit"].isNull()) { if (!ctx["limit"].is<uint32_t>() || ctx["limit"].as<uint32_t>() == 0) return false; v.limit = ctx["limit"].as<uint32_t>(); }
     }
+    // Resource use is decoration too.
+    v.cpu = -1; v.disk = -1; v.mem = 0; v.procs = 0;
+    v.cpuLevel = v.memLevel = v.diskLevel = v.diskFree = 0;
+    JsonObjectConst res = a["res"].as<JsonObjectConst>();
+    if (res["c"].is<uint32_t>() && res["m"].is<uint32_t>() && res["n"].is<uint32_t>()) {
+      v.cpu = int32_t(min<uint32_t>(res["c"].as<uint32_t>(), 1000000)); v.mem = res["m"].as<uint32_t>(); v.procs = res["n"].as<uint32_t>();
+      if (res["d"].is<uint32_t>()) v.disk = int32_t(min<uint32_t>(res["d"].as<uint32_t>(), INT32_MAX));
+      // The helper marks the biggest folder on a nearly full disk.
+      if (v.disk >= 0 && res["f"].is<uint8_t>() && res["f"].as<uint8_t>() < 10) {
+        v.diskFree = res["f"].as<uint8_t>(); v.diskLevel = v.diskFree < 5 ? 2 : 1;
+      }
+    }
   }
   // Idle sessions go last, keeping the helper's order within each group.
   int placed = 0;
@@ -221,6 +251,8 @@ bool parseState(JsonObjectConst root) {
   };
   memory("mem", sysLoad.memFree, sysLoad.memTotal);
   memory("swap", sysLoad.swapFree, sysLoad.swapTotal);
+  memory("disk", sysLoad.diskFree, sysLoad.diskTotal);
+  highlightHeavy();
   receivedAt = millis(); everConnected = true;  // redraws follow from screenKey() changes
   std::vector<AgentStatus> statuses;
   for (int i = 0; i < n; i++) statuses.push_back({agents[i].id.c_str(), agents[i].status.c_str()});

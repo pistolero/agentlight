@@ -277,6 +277,12 @@ fn agent(db: &Connection, pid: u32, dir: &str, selected: Option<&str>, at: u64) 
         Some(waited) => ("waiting".to_string(), waited),
         None => (status, age),
     };
+    let source = crate::resources::Source::new(
+        vec![pid],
+        crate::resources::KILO,
+        std::iter::once(session.clone()).chain(children.iter().map(|c| c.id.clone())),
+        dir,
+    );
     Some(Agent {
         id: format!("kilo:{pid}"),
         kind: "kilo".into(),
@@ -288,6 +294,8 @@ fn agent(db: &Connection, pid: u32, dir: &str, selected: Option<&str>, at: u64) 
         ctx: context(db, &session),
         tasks: tasks(db, &session),
         limits: vec![],
+        res: None,
+        source,
     })
 }
 /// Live Kilo terminals in a directory, oldest first.

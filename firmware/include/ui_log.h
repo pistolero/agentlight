@@ -1,5 +1,6 @@
 #pragma once
 #include "app_state.h"
+#include "ui_grid.h"
 
 // Live conversation log for one agent or subagent, chat style, drag to scroll.
 namespace LogScreen {
@@ -32,6 +33,38 @@ inline void layout() {
   v.contentHeight = y;
   v.layoutDirty = false;
   v.scroll = v.follow ? logMaxScroll() : min(v.scroll, logMaxScroll());
+}
+
+// The session's resource use, as figures for the header's second row. A
+// subagent runs inside its session's processes, so it has none of its own.
+// Highlighted figures keep the card's colors.
+inline std::vector<GridScreen::UsagePart> resourceParts(const LogView &v) {
+  using GridScreen::levelColor;
+  const Agent *a = findAgent(v.agentId);
+  if (v.childId.length() || !a || a->cpu < 0) return {};
+  std::vector<GridScreen::UsagePart> parts = {
+    {GridScreen::processesText(a->procs), Theme::TEXT2, 0},
+    {"cpu " + GridScreen::cpuText(a->cpu), levelColor(a->cpuLevel), 0},
+    {"mem " + GridScreen::sizeText(a->mem), levelColor(a->memLevel), 0}};
+  if (a->disk >= 0) {
+    String disk = "disk " + GridScreen::sizeText(a->disk);
+    if (a->diskLevel) disk += ", " + String(a->diskFree) + "% free";
+    parts.push_back({disk, levelColor(a->diskLevel), 0});
+  }
+  return parts;
+}
+// Figures separated by drawn dots, ending at `right`; returns the width.
+inline int dottedRight(int right, int y, const std::vector<GridScreen::UsagePart> &parts, uint16_t dot, bool draw) {
+  int w = 0;
+  for (const auto &p : parts) w += (w ? 18 : 0) + canvas.textWidth(p.text, font_s16);
+  if (!draw) return w;
+  int x = right - w;
+  for (size_t i = 0; i < parts.size(); i++) {
+    if (i) { canvas.fillCircle(x + 9, y + font_s16.height * 0.55f, 2, dot); x += 18; }
+    canvas.text(x, y, parts[i].text, font_s16, parts[i].color);
+    x += canvas.textWidth(parts[i].text, font_s16);
+  }
+  return w;
 }
 
 inline void header() {
@@ -74,7 +107,16 @@ inline void header() {
   }
   int tx = MARGIN + 136, avail = right - tx;
   canvas.text(tx, 12, canvas.fit(v.title, font_s20, avail), font_s20, TEXT);
-  dotted(tx, 40, canvas.fit(v.contextA, font_s16, avail / 2), canvas.fit(v.contextB, font_s16, avail / 2 - 20), font_s16, TEXT2);
+  // Second row: where the session runs on the left, what it uses on the
+  // right. The process count, then disk, give way first.
+  std::vector<GridScreen::UsagePart> res = resourceParts(v);
+  while (!res.empty() && dottedRight(0, 0, res, TEXT2, false) > avail * 3 / 5) {
+    if (res.front().text.indexOf("process") >= 0) res.erase(res.begin());
+    else res.pop_back();
+  }
+  int resW = res.empty() ? 0 : dottedRight(tx + avail, 40, res, TEXT2, true) + 24;
+  int ctxW = avail - resW;
+  dotted(tx, 40, canvas.fit(v.contextA, font_s16, ctxW / 2), canvas.fit(v.contextB, font_s16, ctxW / 2 - 20), font_s16, TEXT2);
   canvas.fillRect(0, LOG_TOP - 1, WIDTH, 1, DIVIDER);
 }
 
@@ -93,6 +135,7 @@ inline uint32_t key() {
   FrameKey k; k.add(3u);
   k.add(v.revision); k.add(uint32_t(v.scroll)); k.add(uint32_t(v.follow)); k.add(uint32_t(fresh())); k.add(v.state);
   k.add(v.childId.length() ? (c ? c->status : String()) : (a ? a->status : String()));
+  for (const auto &part : resourceParts(v)) { k.add(part.text); k.add(uint32_t(part.color)); }
   return k.h;
 }
 

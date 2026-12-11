@@ -3,6 +3,7 @@
 use serde::Serialize;
 use std::{
     fs,
+    path::PathBuf,
     sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -21,6 +22,10 @@ pub(crate) struct Sys {
     mem: [u32; 2],
     /// Free and total swap, in MiB.
     swap: [u32; 2],
+    /// Free and usable space in MiB on the fullest disk the home folder or a
+    /// session's folder is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk: Option<[u32; 2]>,
 }
 
 /// Busy and total CPU time from the `cpu` line of /proc/stat, in clock ticks.
@@ -53,7 +58,36 @@ pub(crate) fn sample() -> Option<Sys> {
         cores,
         mem,
         swap,
+        disk: disk(),
     })
+}
+
+/// Session folders, as last gathered, whose disks the top bar watches.
+static FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+pub(crate) fn watch_folders(mut dirs: Vec<PathBuf>) {
+    dirs.sort();
+    dirs.dedup();
+    *FOLDERS.lock().unwrap() = dirs;
+}
+
+fn disk() -> Option<[u32; 2]> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let folders = FOLDERS.lock().unwrap().clone();
+    let spaces: Vec<_> = home
+        .into_iter()
+        .chain(folders)
+        .filter_map(|d| crate::resources::disk_space(&d))
+        .collect();
+    fullest(&spaces)
+}
+
+/// The disk with the smallest share free, as free and usable MiB.
+fn fullest(spaces: &[crate::resources::Space]) -> Option<[u32; 2]> {
+    let s = spaces
+        .iter()
+        .min_by_key(|s| (s.free as u128 * 1_000_000 / s.usable as u128, s.fs))?;
+    let mib = |b: u64| (b / (1024 * 1024)).min(u32::MAX as u64) as u32;
+    Some([mib(s.free), mib(s.usable)])
 }
 
 /// CPU use since the previous reading, and the number of CPUs.
@@ -204,6 +238,23 @@ mod tests {
         assert_eq!(percent(t(0, 0), t(2, 3)), 67);
         assert_eq!(percent(t(5, 10), t(5, 10)), 0);
         assert_eq!(percent(t(500, 1000), t(400, 900)), 0);
+    }
+
+    #[test]
+    fn the_fullest_disk_is_shown() {
+        use crate::resources::Space;
+        let gib: u64 = 1024 * 1024 * 1024;
+        let space = |fs, free, usable| Space {
+            fs,
+            free: free * gib,
+            usable: usable * gib,
+        };
+        // A small disk 5% free beats a big one with more free space.
+        assert_eq!(
+            fullest(&[space(1, 100, 1000), space(2, 5, 100)]),
+            Some([5 * 1024, 100 * 1024])
+        );
+        assert_eq!(fullest(&[]), None);
     }
 
     #[test]

@@ -50,11 +50,12 @@ Each session is a card, colored by status:
 
 The top bar shows a count for each status, the time, and whether the display is on USB or Wi-Fi. It also shows how busy your computer is, in a small block left of the moon:
 
-- **CPU** is in 5% steps. It turns amber at 80% and red at 95%.
+- **CPU** is in percent of one core, like `top`, so 4 busy cores show as 400%. It turns amber when the whole computer is 80% busy and red at 95%.
 - **load** is the 1-minute load average. It turns amber when it reaches the number of CPUs, and red at twice that.
 - **RAM** is the memory programs can still use, the *available* figure from `free`. It turns amber below 10% of the total and red below 5%.
-- **swap** is the free swap. It turns amber below 25% and red below 10%. It's hidden if there's no swap.
-- When the status counts need the room, the display shows only CPU and load.
+- **disk**, under RAM, is the free space on the fullest disk that your home folder or a session's folder is on, as `df` counts it. It turns amber below 10% free and red below 5%.
+- **swap** appears only while it runs low: amber below 25% free, red below 10%. It gets its own column, or takes load's place when there's no room.
+- When the status counts need the room, the block shrinks to one column. CPU stays on top, and the figure under it is whichever of load, RAM, disk and swap is most urgent, or load when none is.
 
 | To do this | Do this |
 |---|---|
@@ -81,6 +82,42 @@ Each card shows usage as small text next to the project name. The figures turn a
 - `ctx` is how full the session's context was at its last response. When no context size is available, you see tokens instead of a percent.
 - Codex plan limits apply to your whole account, so every Codex card shows the same numbers.
 - Claude Code only gives its plan limits to a status line script, and Agentlight doesn't install one.
+
+### Resource use
+
+Each card also shows what the session is using of your computer, for every agent:
+
+- **cpu** is in percent of one core, like the top bar. It's hidden while the session uses none.
+- **mem** is the memory its processes use. Memory that processes share is split between them, so figures don't count it twice.
+- **disk** is the size of the session's folder, as `du` counts it. It's measured in the background, refreshed every 5 minutes, and appears a little after the session does. A folder with over 2 million files, or that takes over a minute to measure, isn't shown.
+
+A session using a lot is highlighted by coloring the figure, amber or red:
+
+- **cpu**, when the top bar's CPU is amber or red: the session using the most CPU, in the same color.
+- **mem**, when the top bar's RAM is amber or red: the session using the most memory, in the same color.
+- **disk**, when the disk a session's folder is on has under 10% free (amber) or under 5% (red): the session with the biggest folder on that disk. Its log header also shows how much of the disk is free.
+
+A session is highlighted only if it uses at least a tenth of the CPU or memory in use, so an agent isn't blamed when something else is what's busy. Sessions that tie are all highlighted. The disk highlight waits until the folder has been measured.
+
+When a card is too narrow, disk goes first, then plan limits, then mem, then cpu. A highlighted figure stays until last. Tap the card to see all of them, with the number of processes, at the top of its log.
+
+A session's figures cover the agent and **everything it started**: shells, builds, test runners, MCP servers and background jobs.
+
+- **Commands run through a helper process count too.** Codex runs commands through its app-server, which one terminal starts for all of them, and OpenCode runs them in a shared pty daemon. Each command is matched to its session through a variable the agent sets in its environment:
+
+  | Agent | Variable |
+  |---|---|
+  | Claude Code | `CLAUDE_PID` |
+  | Codex | `CODEX_THREAD_ID` |
+  | OpenCode | `OPENCODE_SESSION_ID` |
+  | Kilo | `KILO_SESSION_ID` or `OPENCODE_SESSION_ID` |
+
+  The Kilo variable hasn't been tested yet.
+- **Background jobs that detach** still count. Once Agentlight has seen a process in a session, it stays with that session.
+- **An agent started from inside another agent** gets its own card, and its processes count only there.
+- **Shared processes are counted where they started.** Codex's app-server counts towards the terminal that started it. OpenCode's pty daemon isn't counted.
+- **OpenCode tabs** share one process, which every tab's card counts. Commands each tab runs count only on that tab's card.
+- **Other users' processes aren't counted**, such as commands run through `sudo`.
 
 ### Sleep mode
 
@@ -178,7 +215,7 @@ All of these start with `cargo run --release --`:
 
 ## Privacy and security
 
-**What the display shows:** session names, project folder names, status and timing, subagent names, and usage figures. Full paths aren't sent. Everything comes from local files, and the helper doesn't send it anywhere except your display.
+**What the display shows:** session names, project folder names, status and timing, subagent names, usage figures, and each session's CPU, memory and folder size. Full paths aren't sent. Everything comes from local files, and the helper doesn't send it anywhere except your display.
 
 **Logs:** a session's recent messages are read only when you tap it, and then appear on the screen. They can contain sensitive text, and nothing is redacted. Reasoning and tool arguments and results are left out. Anyone near the display can read it.
 
@@ -226,7 +263,7 @@ To test the sleep-mode rules, run this from `firmware/`:
 g++ -std=c++17 -Iinclude tests/power_mode_test.cpp -o .pio/power_mode_test && .pio/power_mode_test
 ```
 
-A build counts as new, and gets offered as an update, only when its source or build flags change. The firmware accepts the part of the [managents v1 protocol](https://github.com/tonylook/managents/blob/main/docs/protocol.md) used here. The `WAITING TASK` status needs firmware 0.5.10 or later, so update the display before the helper. The CPU, load and memory figures are an optional `sys` field in each `state` frame that older firmware ignores; the RAM and swap figures need firmware 0.5.20.
+A build counts as new, and gets offered as an update, only when its source or build flags change. The firmware accepts the part of the [managents v1 protocol](https://github.com/tonylook/managents/blob/main/docs/protocol.md) used here. The `WAITING TASK` status needs firmware 0.5.10 or later, so update the display before the helper. The CPU, load and memory figures are an optional `sys` field in each `state` frame that older firmware ignores; the RAM and swap figures need firmware 0.5.20. Each session's resource use is an optional `res` field, `{"c":cpu,"m":MiB,"d":MiB,"n":processes,"f":percent}`, that needs firmware 0.5.22 and older firmware ignores. Its `f` field, the percent free on a nearly full disk, needs firmware 0.5.23. The top bar's disk figure is `sys.disk`, `[free, usable]` in MiB, and needs firmware 0.5.24. Firmware before 0.5.22 also shows the top-bar CPU as a share of the whole computer rather than per core. `--once` prints `res` without `d`, because measuring a folder takes longer than one frame.
 
 ### Display notes
 
