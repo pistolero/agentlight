@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 mod claude_tasks;
+mod codex_server;
 mod frames;
 mod kilo;
 mod logs;
@@ -697,6 +698,27 @@ fn opencode_latest_session(dir: &str) -> Option<String> {
     let path = env_path("XDG_DATA_HOME", home().join(".local/share")).join("opencode/opencode.db");
     opencode_latest_in(&open_db(&path)?, dir)
 }
+/// Top-level OpenCode sessions working now or updated in the last `window`
+/// seconds, newest first, at most 12: (id, folder, title).
+fn opencode_recent_sessions(at: u64, window: u64) -> Vec<(String, String, String)> {
+    let path = env_path("XDG_DATA_HOME", home().join(".local/share")).join("opencode/opencode.db");
+    let Some(db) = open_db(&path) else {
+        return vec![];
+    };
+    opencode_recent_in(&db, at, window)
+}
+fn opencode_recent_in(db: &Connection, at: u64, window: u64) -> Vec<(String, String, String)> {
+    let since = at.saturating_sub(window) * 1000;
+    let v2 = "SELECT id, directory, coalesce(title,'') FROM session_v2 WHERE parent_id IS NULL AND time_archived IS NULL AND (time_updated >= ?1 OR coalesce(time_busy,0) > coalesce(time_idle,0)) ORDER BY time_updated DESC LIMIT 12";
+    let v1 = "SELECT id, directory, coalesce(title,'') FROM session WHERE parent_id IS NULL AND time_updated >= ?1 ORDER BY time_updated DESC LIMIT 12";
+    let Ok(mut query) = db.prepare(v2).or_else(|_| db.prepare(v1)) else {
+        return vec![];
+    };
+    query
+        .query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
 fn opencode_children(session_id: &str) -> Vec<Child> {
     let path = env_path("XDG_DATA_HOME", home().join(".local/share")).join("opencode/opencode.db");
     let Some(db) = open_db(&path) else {
@@ -766,33 +788,59 @@ struct RolloutPayload {
     error: Option<serde::de::IgnoredAny>,
 }
 
+#[derive(Clone)]
 struct CodexThread {
     id: String,
     rollout_path: PathBuf,
     title: Option<String>,
 }
-fn codex_thread(dir: &str) -> Option<CodexThread> {
-    let root = env_path("CODEX_HOME", home().join(".codex"));
-    codex_thread_at(&root, dir)
-}
+#[cfg(test)]
 fn codex_thread_at(root: &Path, dir: &str) -> Option<CodexThread> {
-    let db = codex_db(root)?;
+    codex_threads_at(root, dir, 1, None).into_iter().next()
+}
+/// The threads to show for a folder where `terminals` Codex terminals run:
+/// those the shared app-server has loaded, then, if there are fewer of them
+/// than terminals, the most recently active others. Without an answer from
+/// the app-server, the most recently active ones.
+fn codex_threads_at(
+    root: &Path,
+    dir: &str,
+    terminals: usize,
+    loaded: Option<&[String]>,
+) -> Vec<CodexThread> {
+    let Some(db) = codex_db(root) else {
+        return vec![];
+    };
     // Newer Codex databases keep the displayed session name separately from
     // the initial prompt in title. Internal subagent threads are not cards.
-    let scope = "FROM threads WHERE cwd=?1 AND archived=0 AND source NOT IN ('exec','mcp') AND source NOT LIKE '%\"subagent\"%' ORDER BY updated_at DESC,created_at DESC LIMIT 1";
-    let named =
-        format!("SELECT id, rollout_path, coalesce(nullif(trim(name),''),title,'') {scope}");
+    let scope = "FROM threads WHERE cwd=?1 AND archived=0 AND source NOT IN ('exec','mcp') AND source NOT LIKE '%\"subagent\"%' ORDER BY updated_at DESC,created_at DESC LIMIT 200";
+    let all = codex_thread_rows(&db, scope, dir);
+    let is_loaded = |t: &CodexThread| loaded.is_some_and(|l| l.contains(&t.id));
+    let mut threads: Vec<CodexThread> = all.iter().filter(|t| is_loaded(t)).cloned().collect();
+    let missing = terminals.saturating_sub(threads.len());
+    threads.extend(all.iter().filter(|t| !is_loaded(t)).take(missing).cloned());
+    threads
+}
+fn codex_thread_by_id(root: &Path, id: &str) -> Option<CodexThread> {
+    let db = codex_db(root)?;
+    codex_thread_rows(&db, "FROM threads WHERE id=?1", id).into_iter().next()
+}
+fn codex_thread_rows(db: &Connection, scope: &str, arg: &str) -> Vec<CodexThread> {
+    let named = format!("SELECT id, rollout_path, coalesce(nullif(trim(name),''),title,'') {scope}");
     let legacy = format!("SELECT id, rollout_path, coalesce(title,'') {scope}");
-    let mut query = db.prepare(&named).or_else(|_| db.prepare(&legacy)).ok()?;
+    let Ok(mut query) = db.prepare(&named).or_else(|_| db.prepare(&legacy)) else {
+        return vec![];
+    };
     query
-        .query_row([dir], |r| {
+        .query_map([arg], |r| {
             Ok(CodexThread {
                 id: r.get(0)?,
                 rollout_path: PathBuf::from(r.get::<_, String>(1)?),
                 title: activity(&r.get::<_, String>(2)?),
             })
         })
-        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
 }
 fn codex_db(root: &Path) -> Option<Connection> {
     let dbpath = fs::read_dir(root)
@@ -1261,6 +1309,58 @@ fn opencode_tabs(dir: &str) -> Vec<OpenTab> {
         .unwrap_or_default()
 }
 
+/// One Codex thread's card, and the plan usage its transcript last reported.
+fn codex_card(thread: CodexThread, dir: &str, pids: &[u32]) -> (Agent, usage::CodexUsage) {
+    let children = codex_children(&thread.id);
+    let (status, age) = codex_status(&thread.rollout_path);
+    let values = usage::tail_values(&thread.rollout_path, 256 * 1024, b"\"payload\"")
+        .map(|(values, _)| values)
+        .unwrap_or_default();
+    let status = at_prompt_status(&status, || {
+        subagents_busy(&children)
+            || codex_background(&values)
+                .into_iter()
+                .any(|(from, to)| process_started_during(from, to, &["codex"]))
+    })
+    .to_string();
+    let stopped = (status == "working")
+        .then(|| {
+            codex_stopped_on_user(
+                codex_pending_call(&values).as_ref(),
+                now(),
+                codex_process_started_since,
+                false,
+            )
+        })
+        .flatten();
+    let base = match stopped {
+        Some(waited) => ("waiting".to_string(), waited),
+        None => (status, age),
+    };
+    let (status, age) = waits::codex(&values).resolve((&base.0, base.1), now());
+    let codex_usage = usage::codex_usage(&thread.rollout_path).unwrap_or_default();
+    let source = resources::Source::new(
+        pids.to_vec(),
+        resources::CODEX,
+        std::iter::once(thread.id.clone()).chain(children.iter().map(|c| c.id.clone())),
+        dir,
+    );
+    let agent = Agent {
+        id: limit_text(&format!("codex:{}", thread.id), 48),
+        kind: "codex".into(),
+        name: name(dir),
+        children,
+        activity: thread.title,
+        status,
+        age,
+        tasks: None,
+        ctx: codex_usage.ctx.clone(),
+        limits: vec![],
+        res: None,
+        source,
+    };
+    (agent, codex_usage)
+}
 fn process_sessions() -> Vec<Agent> {
     let mut result = Vec::new();
     let mut codex_plan = usage::CodexUsage::default();
@@ -1268,6 +1368,7 @@ fn process_sessions() -> Vec<Agent> {
     // them count towards its figures.
     let mut folder_pids: std::collections::HashMap<(String, String), Vec<u32>> =
         Default::default();
+    let mut opencode_servers = vec![];
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
         Err(_) => return result,
@@ -1298,6 +1399,11 @@ fn process_sessions() -> Vec<Agent> {
             continue;
         }
         let is_kilo = matches!(executable, "kilo" | ".kilo");
+        // The OpenCode desktop app runs its sessions in an `opencode serve`.
+        if executable == "opencode" && args.iter().skip(1).any(|s| s == "serve") {
+            opencode_servers.push(pid);
+            continue;
+        }
         if is_kilo {
             let args: Vec<_> = args.iter().map(|s| s.as_ref()).collect();
             if !kilo::is_session_command(executable, &args) {
@@ -1324,6 +1430,10 @@ fn process_sessions() -> Vec<Agent> {
             if pids.len() > 1 {
                 continue;
             }
+        }
+        // Codex cards are made per thread once every terminal is known.
+        if executable == "codex" {
+            continue;
         }
         if matches!(executable, "kilo" | ".kilo") {
             let args: Vec<_> = args.iter().map(|s| s.as_ref()).collect();
@@ -1363,95 +1473,101 @@ fn process_sessions() -> Vec<Agent> {
                 continue;
             }
         }
-        let codex = if executable == "codex" {
-            codex_thread(&dir)
-        } else {
-            None
-        };
-        let children = codex
-            .as_ref()
-            .map(|thread| codex_children(&thread.id))
-            .unwrap_or_default();
-        let (status, age) = if executable == "opencode" {
-            opencode_status(&dir, None)
-        } else {
-            let (status, age) = codex
-                .as_ref()
-                .map(|thread| codex_status(&thread.rollout_path))
-                .unwrap_or_else(|| ("waiting".into(), 0));
-            let values = codex
-                .as_ref()
-                .and_then(|thread| {
-                    usage::tail_values(&thread.rollout_path, 256 * 1024, b"\"payload\"")
-                })
-                .map(|(values, _)| values)
-                .unwrap_or_default();
-            let status = at_prompt_status(&status, || {
-                subagents_busy(&children)
-                    || codex_background(&values)
-                        .into_iter()
-                        .any(|(from, to)| process_started_during(from, to, &["codex"]))
-            })
-            .to_string();
-            let stopped = codex
-                .as_ref()
-                .filter(|_| status == "working")
-                .and_then(|_| {
-                    codex_stopped_on_user(
-                        codex_pending_call(&values).as_ref(),
-                        now(),
-                        codex_process_started_since,
-                        false,
-                    )
-                });
-            let base = match stopped {
-                Some(waited) => ("waiting".into(), waited),
-                None => (status, age),
-            };
-            if codex.is_some() {
-                waits::codex(&values).resolve((&base.0, base.1), now())
-            } else {
-                base
-            }
-        };
-        let codex_usage = codex
-            .as_ref()
-            .and_then(|thread| usage::codex_usage(&thread.rollout_path))
-            .unwrap_or_default();
-        if codex_usage.at > codex_plan.at {
-            codex_plan = codex_usage.clone();
-        }
-        let source = match &codex {
-            Some(thread) => resources::Source::new(
-                vec![pid],
-                resources::CODEX,
-                std::iter::once(thread.id.clone()).chain(children.iter().map(|c| c.id.clone())),
-                &dir,
-            ),
-            None if executable == "opencode" => resources::Source::new(
+        // OpenCode without open tabs: one card for the folder.
+        let (status, age) = opencode_status(&dir, None);
+        result.push(Agent {
+            id: format!("{executable}:{pid}"),
+            kind: executable.into(),
+            name: name(&dir),
+            children: vec![],
+            activity: None,
+            status,
+            age,
+            tasks: None,
+            ctx: None,
+            limits: vec![],
+            res: None,
+            source: resources::Source::new(
                 vec![pid],
                 resources::OPENCODE,
                 opencode_latest_session(&dir),
                 &dir,
             ),
-            None => resources::Source::new(vec![pid], resources::CODEX, None, &dir),
-        };
-        result.push(Agent {
-            id: format!("{executable}:{pid}"),
-            kind: executable.into(),
-            name: name(&dir),
-            children,
-            activity: codex.and_then(|thread| thread.title),
-            status,
-            age,
-            tasks: None,
-            ctx: codex_usage.ctx,
-            limits: vec![],
-            res: None,
-            source,
         });
     }
-    for agent in result.iter_mut().filter(|a| a.kind != "kilo") {
+    // OpenCode's desktop app: nothing on disk says which sessions it has
+    // open, so while its server runs, each session that is working or was
+    // active in the last 2 hours gets a card, as a quiet session would keep
+    // its alert that long. Sessions an OpenCode terminal shows aren't repeated.
+    if !opencode_servers.is_empty() {
+        let shown: HashSet<String> = result
+            .iter()
+            .filter_map(|a| a.id.strip_prefix("opencode:").map(str::to_owned))
+            .collect();
+        for (session, dir, title) in opencode_recent_sessions(now(), 7200) {
+            if shown.contains(&session) {
+                continue;
+            }
+            let (status, age) = opencode_status(&dir, Some(&session));
+            let children = opencode_children(&session);
+            let source = resources::Source::new(
+                opencode_servers.clone(),
+                resources::OPENCODE,
+                std::iter::once(session.clone()).chain(children.iter().map(|c| c.id.clone())),
+                &dir,
+            );
+            result.push(Agent {
+                id: limit_text(&format!("opencode:{session}"), 48),
+                kind: "opencode".into(),
+                name: name(&dir),
+                activity: activity(&title),
+                status,
+                age,
+                children,
+                tasks: None,
+                ctx: usage::opencode_context(&session),
+                limits: vec![],
+                res: None,
+                source,
+            });
+        }
+    }
+    // Codex: a card for each thread open in a folder where Codex terminals
+    // run. The terminals' own processes count towards every one of them.
+    let codex_folders: Vec<_> = folder_pids.iter().filter(|((exe, _), _)| exe == "codex").collect();
+    let loaded = if codex_folders.is_empty() {
+        None
+    } else {
+        codex_server::loaded_threads()
+    };
+    let codex_root = env_path("CODEX_HOME", home().join(".codex"));
+    for ((_, dir), pids) in codex_folders {
+        let threads = codex_threads_at(&codex_root, dir, pids.len(), loaded.as_deref());
+        if threads.is_empty() {
+            result.push(Agent {
+                id: format!("codex:{}", pids[0]),
+                kind: "codex".into(),
+                name: name(dir),
+                children: vec![],
+                activity: None,
+                status: "waiting".into(),
+                age: 0,
+                tasks: None,
+                ctx: None,
+                limits: vec![],
+                res: None,
+                source: resources::Source::new(pids.clone(), resources::CODEX, None, dir),
+            });
+        }
+        for thread in threads {
+            let (agent, codex_usage) = codex_card(thread, dir, pids);
+            if codex_usage.at > codex_plan.at {
+                codex_plan = codex_usage;
+            }
+            result.push(agent);
+        }
+    }
+    for agent in result.iter_mut().filter(|a| a.kind == "opencode") {
         let key = (agent.kind.clone(), agent.source.dir.to_string_lossy().into_owned());
         if let Some(pids) = folder_pids.get(&key) {
             agent.source.roots = pids.clone();
@@ -2061,6 +2177,42 @@ pub(crate) mod tests {
         .unwrap();
         assert!(codex_thread_at(&root, "/project").unwrap().title.is_none());
         assert!(codex_thread_at(&root, "/missing").is_none());
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn opencode_desktop_sessions_are_the_recent_and_working_ones() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, parent_id TEXT, time_archived INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+            INSERT INTO session_v2 VALUES ('recent','/p','Recent',NULL,NULL,9000000,0,0);
+            INSERT INTO session_v2 VALUES ('busy','/p','Busy',NULL,NULL,1000000,2000000,1500000);
+            INSERT INTO session_v2 VALUES ('old','/p','Old',NULL,NULL,1000000,1000000,1500000);
+            INSERT INTO session_v2 VALUES ('child','/p','Child','recent',NULL,9000000,0,0);
+            INSERT INTO session_v2 VALUES ('archived','/p','Archived',NULL,5,9000000,0,0);").unwrap();
+        let ids: Vec<String> = opencode_recent_in(&db, 10_000, 7200).into_iter().map(|(id, _, _)| id).collect();
+        assert_eq!(ids, ["recent", "busy"]);
+    }
+    #[test]
+    fn codex_cards_follow_the_threads_the_app_server_has_open() {
+        let root = std::env::temp_dir().join(format!("agentlight-codex-open-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let db = Connection::open(root.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT, cwd TEXT, rollout_path TEXT, title TEXT, name TEXT, source TEXT, archived INTEGER, updated_at INTEGER, created_at INTEGER);
+            INSERT INTO threads VALUES ('newest','/p','n.jsonl','','','cli',0,40,40);
+            INSERT INTO threads VALUES ('open-a','/p','a.jsonl','','','vscode',0,30,30);
+            INSERT INTO threads VALUES ('closed','/p','c.jsonl','','','cli',0,20,20);
+            INSERT INTO threads VALUES ('open-b','/p','b.jsonl','','','vscode',0,10,10);
+            INSERT INTO threads VALUES ('elsewhere','/q','e.jsonl','','','cli',0,50,50);").unwrap();
+        let ids = |threads: Vec<CodexThread>| threads.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let open = ["open-a".to_string(), "open-b".to_string(), "elsewhere".to_string()];
+        // Every thread the app-server has open in the folder, however many terminals.
+        assert_eq!(ids(codex_threads_at(&root, "/p", 1, Some(&open))), ["open-a", "open-b"]);
+        // A terminal it doesn't serve shows the most recent other thread.
+        assert_eq!(ids(codex_threads_at(&root, "/p", 3, Some(&open))), ["open-a", "open-b", "newest"]);
+        // Without an answer, one recent thread per terminal.
+        assert_eq!(ids(codex_threads_at(&root, "/p", 2, None)), ["newest", "open-a"]);
+        assert_eq!(codex_thread_by_id(&root, "closed").unwrap().rollout_path, Path::new("c.jsonl"));
+        assert!(codex_thread_by_id(&root, "missing").is_none());
         drop(db);
         fs::remove_dir_all(root).unwrap();
     }

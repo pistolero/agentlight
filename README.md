@@ -115,7 +115,8 @@ A session's figures cover the agent and **everything it started**: shells, build
   The Kilo variable hasn't been tested yet.
 - **Background jobs that detach** still count. Once Agentlight has seen a process in a session, it stays with that session.
 - **An agent started from inside another agent** gets its own card, and its processes count only there.
-- **Shared processes are counted where they started.** Codex's app-server counts towards the terminal that started it. OpenCode's pty daemon isn't counted.
+- **Shared processes are counted where they started.** Codex's app-server counts towards the Codex cards of the folder whose terminal started it, while that terminal runs. OpenCode's pty daemon isn't counted.
+- **Codex terminals in one folder** count towards every Codex card in that folder, because Agentlight can't tell which terminal shows which session. Commands each session runs count only on its own card.
 - **OpenCode tabs** share one process, which every tab's card counts. Commands each tab runs count only on that tab's card.
 - **Other users' processes aren't counted**, such as commands run through `sudo`.
 
@@ -234,8 +235,8 @@ All of these start with `cargo run --release --`:
 | Agent | Source | Good to know |
 |---|---|---|
 | Claude Code | `~/.claude/sessions` and transcripts | Shows tasks, subagents and logs |
-| Codex | Its thread database and session files | Permission prompts are inferred. Shows subworkers and logs |
-| OpenCode | Its SQLite database and open tabs | Shows subagents and logs |
+| Codex | Its thread database, session files and app-server | Permission prompts are inferred. Shows subworkers and logs |
+| OpenCode | Its SQLite database, terminal tabs and desktop app server | Shows subagents and logs |
 | Kilo | Its SQLite database | Shows its todo list and subagents. Permission prompts are inferred. **Logs aren't available yet** |
 
 Some things can't be read directly:
@@ -243,6 +244,8 @@ Some things can't be read directly:
 - **Codex and Kilo don't record permission prompts** where Agentlight can see them. A session counts as waiting when a command-type tool has had no result for 30 seconds, no process has started for it, and no subagent is active. So a prompt can take up to 30 seconds to appear, and another busy session can occasionally hide one.
 - **Kilo doesn't record which terminal owns which session.** With several terminals in one folder, Agentlight pairs them in start order, which can be wrong if you switch sessions inside a terminal. A lone terminal follows its folder's most active session, as long as that session is newer than the terminal.
 - **Work left running in the background** keeps a finished turn on WAITING TASK rather than NEEDS YOU. Claude Code reports running background commands itself, including Monitors, and Agentlight follows its Workflows in the transcript. For Codex and Kilo, Agentlight checks that the command's process is still alive, and OpenCode records its running jobs. A subagent quiet for 30 minutes stops counting, in case it was killed. A server left running on purpose also keeps its session on WAITING TASK.
+- **Codex terminals share an app-server,** so the files don't say which sessions are open. Agentlight asks the app-server over its local socket, at most every 10 seconds and only while a Codex terminal runs. It shows a card for each open session in a folder where a Codex terminal runs, including one opened another way, such as through Codex's remote control. If the app-server can't be reached, each terminal shows one of its folder's most recently active sessions.
+- **The OpenCode desktop app doesn't record which sessions it has open.** While its server (`opencode serve`) runs, Agentlight shows each top-level session that is working or was active in the last 2 hours, up to 12, from any folder. A session an OpenCode terminal already shows isn't repeated. The server process counts towards each of these cards.
 - **After a session goes quiet,** it shows NEEDS YOU for 2 hours and then IDLE, so an alert nobody answers ends by itself.
 - **A new session counts as needing you,** because it's waiting for your first message.
 

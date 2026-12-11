@@ -1,5 +1,5 @@
 //! On-demand display excerpts; never include reasoning blocks or tool payloads.
-use crate::{codex_child_threads, codex_db, codex_thread, env_path, home, open_db, Claude, State};
+use crate::{codex_child_threads, codex_db, codex_thread_by_id, env_path, home, open_db, Claude, State};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -195,15 +195,15 @@ fn codex_child_entries(db: &rusqlite::Connection, parent: &str, child: &str) -> 
         .thread;
     transcript(&thread.rollout_path, false)
 }
-fn codex(pid: u32, child: Option<&str>) -> Option<Vec<Entry>> {
-    let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-    let thread = codex_thread(cwd.to_string_lossy().as_ref())?;
+fn codex(thread: &str, child: Option<&str>) -> Option<Vec<Entry>> {
+    if !safe(thread) {
+        return None;
+    }
+    let root = env_path("CODEX_HOME", home().join(".codex"));
+    let thread = codex_thread_by_id(&root, thread)?;
     match child {
         None => transcript(&thread.rollout_path, false),
-        Some(child) => {
-            let root = env_path("CODEX_HOME", home().join(".codex"));
-            codex_child_entries(&codex_db(&root)?, &thread.id, child)
-        }
+        Some(child) => codex_child_entries(&codex_db(&root)?, &thread.id, child),
     }
 }
 /// Recent conversation entries for an agent, or for one of its subagents.
@@ -230,11 +230,8 @@ pub fn entries(id: &str, child: Option<&str>) -> Option<Vec<Entry>> {
         }
     } else if let Some(session) = id.strip_prefix("opencode:") {
         opencode(child.unwrap_or(session))
-    } else if let Some(pid) = id
-        .strip_prefix("codex:")
-        .and_then(|p| p.parse::<u32>().ok())
-    {
-        codex(pid, child)
+    } else if let Some(thread) = id.strip_prefix("codex:") {
+        codex(thread, child)
     } else {
         None
     }
